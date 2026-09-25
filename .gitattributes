@@ -1,0 +1,17 @@
+# Нормализация переводов строк: исходники и документация хранятся в LF,
+# .bat/.cmd/.ps1 — в CRLF (требование Windows).
+* text=auto
+
+*.cs        text diff=csharp
+*.csproj    text
+*.sln       text
+*.md        text
+.gitignore  text
+.gitattributes text
+
+# Двоичные файлы: книга Excel не должна проходить через текстовую нормализацию.
+*.xlsx      binary
+*.pdb       binary
+*.png       binary
+*.ico       binary
+*.pdf       binary

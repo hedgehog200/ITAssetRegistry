@@ -1,0 +1,22 @@
+# .NET
+bin/
+obj/
+publish/
+*.user
+*.suo
+
+# Runtime and local backups
+*.lock
+*.bak
+*.tmp.xlsx
+data/*_export.csv
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# Тесты и локальные инструменты
+TestResults/
+*.binlog
+.serena/
