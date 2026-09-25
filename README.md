@@ -2,6 +2,26 @@
 
 Комплект для учёта ИТ-активов компании: заполненная книга Microsoft Excel (`.xlsx`) и настольное приложение на **C#/.NET 8 Windows Forms**. Пользователь работает с таблицей и кнопками интерфейса: добавляет активы, ищет их по фильтрам, удаляет записи с указанием причины, проверяет базу и экспортирует данные.
 
+| | |
+|---|---|
+| Репозиторий | https://github.com/hedgehog200/ITAssetRegistry |
+| Клонирование | `git clone https://github.com/hedgehog200/ITAssetRegistry.git` |
+| Платформа | Windows 10/11, .NET 8, Windows Forms |
+| Зависимости | ClosedXML 0.105.0, xUnit |
+
+## Быстрый старт
+
+```powershell
+git clone https://github.com/hedgehog200/ITAssetRegistry.git
+cd ITAssetRegistry
+dotnet restore
+dotnet build ITAssetRegistry.sln -c Release
+dotnet test tests\ITAssetRegistry.Tests.csproj -c Release
+dotnet run --project src\ITAssetRegistry.csproj -c Release
+```
+
+Готовый исполняемый файл собирается командой публикации (см. раздел «Публикация отдельного приложения»).
+
 ## Состав комплекта
 
 ```text
@@ -24,7 +44,8 @@
 ├── ITAssetRegistry.sln                # решение Visual Studio
 ├── CHANGELOG.md
 ├── README.md
-└── .gitignore
+├── .gitignore
+└── .gitattributes
 ```
 
 Демонстрационные записи вымышленные. Перед использованием в компании их следует заменить фактическими данными после согласования владельца процесса.
@@ -38,7 +59,7 @@
 
 ## Запуск из исходников
 
-Из корня комплекта:
+Из корня комплекта (после `git clone https://github.com/hedgehog200/ITAssetRegistry.git`):
 
 ```powershell
 dotnet restore
