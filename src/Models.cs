@@ -5,6 +5,7 @@ namespace ItAssetRegistry;
 public static class WorkbookSchema
 {
     public const string AssetsSheet = "Активы";
+    public const string ConsumablesSheet = "Расходные материалы";
     public const string AuditSheet = "История операций";
     public const string ReferenceSheet = "Справочники";
     public const string MetadataSheet = "Метаданные";
@@ -27,6 +28,37 @@ public static class WorkbookSchema
         "Дата последней инвентаризации",
         "Примечание",
         "Дата добавления"
+    };
+
+    /// <summary>
+    /// Лист расходных материалов. Остаток сравнивается с минимальным запасом:
+    /// при <c>Остаток &lt;= Минимальный запас</c> требуется закупка.
+    /// </summary>
+    public static readonly string[] ConsumableHeaders =
+    {
+        "Код",
+        "Наименование",
+        "Категория",
+        "Единица измерения",
+        "Остаток",
+        "Минимальный запас",
+        "Требуется закупка",
+        "Рекомендуемая закупка",
+        "Дата последней инвентаризации",
+        "Ответственный",
+        "Местоположение",
+        "Примечание",
+        "Дата добавления"
+    };
+
+    public static readonly string[] ConsumableCategories =
+    {
+        "Канцелярские товары",
+        "Картриджи и тонер",
+        "Кабели и адаптеры",
+        "Сетевое оборудование",
+        "Средства уборки",
+        "Прочее"
     };
 
     public static readonly string[] AuditHeaders =
@@ -74,6 +106,9 @@ public static class WorkbookSchema
     };
 
     public const string DefaultStatus = "В эксплуатации";
+    public const string DefaultUnit = "шт.";
+    public const string NeedsPurchaseYes = "Да";
+    public const string NeedsPurchaseNo = "Нет";
     public const string UnknownValue = "Не указано";
 }
 
@@ -121,6 +156,60 @@ public sealed record AssetFilter(
     string? Assignee = null,
     int? Limit = null,
     int Offset = 0);
+
+public sealed record ConsumableInput(
+    string? Code,
+    string? Name,
+    string? Category = null,
+    string? Unit = null,
+    int? Stock = null,
+    int? MinimumStock = null,
+    DateTime? LastInventoryDate = null,
+    string? Assignee = null,
+    string? Location = null,
+    string? Note = null);
+
+public sealed record Consumable(
+    string Code,
+    string Name,
+    string Category,
+    string Unit,
+    int Stock,
+    int MinimumStock,
+    DateTime? LastInventoryDate,
+    string Assignee,
+    string Location,
+    string Note,
+    DateTime CreatedAt)
+{
+    /// <summary>Закупка требуется, когда остаток достиг минимального запаса или ниже.</summary>
+    public bool NeedsPurchase => Stock <= MinimumStock;
+
+    /// <summary>Количество единиц до уровня выше минимального запаса.</summary>
+    public int RecommendedPurchase => NeedsPurchase ? MinimumStock + 1 - Stock : 0;
+}
+
+public sealed record ConsumableInventoryInput(
+    int CountedStock,
+    int MinimumStock,
+    string? Note = null);
+
+public sealed record ConsumableFilter(
+    string? Code = null,
+    string? Query = null,
+    string? Category = null,
+    bool? NeedsPurchase = null,
+    string? Assignee = null,
+    int? Limit = null,
+    int Offset = 0);
+
+public sealed record ConsumableStatistics(
+    int TotalItems,
+    int TotalUnits,
+    int ItemsNeedingPurchase,
+    int UnitsToPurchase,
+    IReadOnlyDictionary<string, int> ByCategory,
+    IReadOnlyList<Consumable> PurchaseList);
 
 public sealed record AuditEntry(
     DateTime OperationAt,
@@ -233,6 +322,102 @@ public static class AssetNormalizer
 
     private static string CleanOrDefault(string? value, string fallback = WorkbookSchema.UnknownValue) =>
         string.IsNullOrWhiteSpace(value?.Trim()) ? fallback : value.Trim();
+
+    private static void EnsureLength(string value, int maxLength, string fieldName)
+    {
+        if (value.Length > maxLength)
+        {
+            throw new AssetValidationException(
+                $"Поле «{fieldName}» содержит {value.Length} символов, максимум — {maxLength}.");
+        }
+    }
+}
+
+public static class ConsumableNormalizer
+{
+    public static Consumable Normalize(ConsumableInput input, DateTime? createdAt = null)
+    {
+        var code = AssetNormalizer.Clean(input.Code);
+        var name = AssetNormalizer.Clean(input.Name);
+
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            throw new AssetValidationException("Не указан код расходного материала.");
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new AssetValidationException("Не указано наименование расходного материала.");
+        }
+
+        EnsureLength(code, 50, "Код");
+        EnsureLength(name, 200, "Наименование");
+
+        var unit = string.IsNullOrWhiteSpace(input.Unit)
+            ? WorkbookSchema.DefaultUnit
+            : AssetNormalizer.Clean(input.Unit);
+        var category = string.IsNullOrWhiteSpace(input.Category)
+            ? WorkbookSchema.UnknownValue
+            : AssetNormalizer.Clean(input.Category);
+        var assignee = string.IsNullOrWhiteSpace(input.Assignee)
+            ? WorkbookSchema.UnknownValue
+            : AssetNormalizer.Clean(input.Assignee);
+        var location = string.IsNullOrWhiteSpace(input.Location)
+            ? WorkbookSchema.UnknownValue
+            : AssetNormalizer.Clean(input.Location);
+        var note = AssetNormalizer.Clean(input.Note);
+
+        EnsureLength(unit, 30, "Единица измерения");
+        EnsureLength(category, 100, "Категория");
+        EnsureLength(assignee, 150, "Ответственный");
+        EnsureLength(location, 255, "Местоположение");
+        EnsureLength(note, 2000, "Примечание");
+
+        var stock = input.Stock ?? 0;
+        var minimumStock = input.MinimumStock ?? 0;
+        if (stock < 0)
+        {
+            throw new AssetValidationException("Остаток не может быть отрицательным.");
+        }
+
+        if (minimumStock < 0)
+        {
+            throw new AssetValidationException("Минимальный запас не может быть отрицательным.");
+        }
+
+        return new Consumable(
+            code,
+            name,
+            category,
+            unit,
+            stock,
+            minimumStock,
+            input.LastInventoryDate?.Date,
+            assignee,
+            location,
+            note,
+            createdAt ?? DateTime.Now);
+    }
+
+    public static Consumable WithInventory(Consumable item, ConsumableInventoryInput input)
+    {
+        if (input.CountedStock < 0)
+        {
+            throw new AssetValidationException("Фактический остаток не может быть отрицательным.");
+        }
+
+        if (input.MinimumStock < 0)
+        {
+            throw new AssetValidationException("Минимальный запас не может быть отрицательным.");
+        }
+
+        return item with
+        {
+            Stock = input.CountedStock,
+            MinimumStock = input.MinimumStock,
+            LastInventoryDate = DateTime.Now.Date
+        };
+    }
 
     private static void EnsureLength(string value, int maxLength, string fieldName)
     {

@@ -23,8 +23,9 @@ public sealed class ExcelAssetRepositoryTests : IDisposable
         Assert.True(created);
         Assert.True(File.Exists(_databasePath));
         Assert.Equal(15, repository.GetAll().Count);
+        Assert.Equal(8, repository.GetConsumables().Count);
         Assert.Empty(repository.Validate());
-        Assert.Equal(15, repository.GetAudit().Count);
+        Assert.Equal(23, repository.GetAudit().Count);
     }
 
     [Fact]
@@ -361,9 +362,11 @@ public sealed class ExcelAssetRepositoryTests : IDisposable
         var assets = repository.GetAll();
 
         Assert.Equal(15, assets.Count);
-        Assert.Equal(15, repository.GetAudit().Count);
+        Assert.Equal(8, repository.GetConsumables().Count);
+        Assert.Equal(23, repository.GetAudit().Count);
         Assert.Empty(repository.GetDataIssues());
         Assert.Empty(repository.Validate());
+        Assert.Equal(4, repository.GetConsumablesStatistics().ItemsNeedingPurchase);
         Assert.Equal(15, assets.Select(x => x.InventoryNumber).Distinct(StringComparer.OrdinalIgnoreCase).Count());
         Assert.All(assets, x => Assert.Contains(x.Status, WorkbookSchema.AllowedStatuses));
         Assert.True(assets.Select(x => x.Status).Distinct().Count() > 1);

@@ -6,10 +6,16 @@ namespace ItAssetRegistry;
 public sealed class ReasonDialog : Form
 {
     private readonly TextBox _reasonBox = new();
+    private readonly string _title;
 
-    public ReasonDialog(Asset asset)
+    public ReasonDialog(Asset asset) : this(asset.InventoryNumber, asset.Name, "Удаление актива")
     {
-        Text = "Удаление актива";
+    }
+
+    public ReasonDialog(string code, string name, string title)
+    {
+        _title = title;
+        Text = title;
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -17,9 +23,9 @@ public sealed class ReasonDialog : Form
         ShowInTaskbar = false;
         ClientSize = new Size(560, 220);
 
-        var title = new Label
+        var titleLabel = new Label
         {
-            Text = $"Удалить актив {asset.InventoryNumber}?\n{asset.Name}",
+            Text = $"Удалить {code}?\n{name}",
             AutoSize = false,
             Location = new Point(18, 12),
             Size = new Size(524, 44),
@@ -67,7 +73,7 @@ public sealed class ReasonDialog : Form
         buttons.Controls.Add(cancel);
         buttons.Controls.Add(confirm);
 
-        Controls.Add(title);
+        Controls.Add(titleLabel);
         Controls.Add(prompt);
         Controls.Add(_reasonBox);
         Controls.Add(buttons);
@@ -82,7 +88,7 @@ public sealed class ReasonDialog : Form
     {
         if (string.IsNullOrWhiteSpace(_reasonBox.Text))
         {
-            MessageBox.Show(this, "Укажите причину удаления.", "Удаление актива", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "Укажите причину удаления.", _title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _reasonBox.Focus();
             return;
         }

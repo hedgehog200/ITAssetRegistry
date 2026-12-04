@@ -60,6 +60,23 @@ public sealed class ExcelAssetRepository
                         "demo",
                         "Исходная демонстрационная загрузка"));
             }
+
+            var demoConsumables = DemoData.GetConsumables();
+            foreach (var input in demoConsumables)
+            {
+                var consumable = ConsumableNormalizer.Normalize(input, DateTime.Now.AddSeconds(-demoConsumables.Count));
+                AppendConsumableRow(workbook.Worksheet(WorkbookSchema.ConsumablesSheet), consumable);
+                AppendAuditRow(
+                    workbook.Worksheet(WorkbookSchema.AuditSheet),
+                    new AuditEntry(
+                        consumable.CreatedAt,
+                        "ДОБАВЛЕНИЕ",
+                        consumable.Code,
+                        consumable.Name,
+                        string.Empty,
+                        "demo",
+                        "Исходная демонстрационная загрузка расходных материалов"));
+            }
         }
 
         SaveWorkbook(workbook, createBackup: replacingExistingFile);
@@ -272,6 +289,276 @@ public sealed class ExcelAssetRepository
             assets.Sum(x => x.Cost ?? 0m));
     }
 
+    public IReadOnlyList<Consumable> GetConsumables()
+    {
+        EnsureDatabaseExists();
+        using var lease = AcquireFileLease();
+        using var workbook = LoadWorkbook();
+        var worksheet = GetWorksheet(workbook, WorkbookSchema.ConsumablesSheet);
+        EnsureHeaders(worksheet, WorkbookSchema.ConsumableHeaders);
+        return ReadConsumableRows(worksheet);
+    }
+
+    public IReadOnlyList<Consumable> SearchConsumables(ConsumableFilter filter)
+    {
+        if (filter.Limit is <= 0)
+        {
+            throw new AssetValidationException("Ограничение выборки должно быть больше нуля.");
+        }
+
+        if (filter.Offset < 0)
+        {
+            throw new AssetValidationException("Смещение выборки не может быть отрицательным.");
+        }
+
+        var query = filter.Query?.Trim();
+        IEnumerable<Consumable> result = GetConsumables();
+
+        if (!string.IsNullOrWhiteSpace(filter.Code))
+        {
+            result = result.Where(x => string.Equals(x.Code, filter.Code.Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            result = result.Where(x =>
+                Contains(x.Code, query) || Contains(x.Name, query) || Contains(x.Category, query) ||
+                Contains(x.Assignee, query) || Contains(x.Location, query) || Contains(x.Note, query));
+        }
+
+        if (!string.IsNullOrWhiteSpace(filter.Category))
+        {
+            result = result.Where(x => Contains(x.Category, filter.Category));
+        }
+
+        if (!string.IsNullOrWhiteSpace(filter.Assignee))
+        {
+            result = result.Where(x => Contains(x.Assignee, filter.Assignee));
+        }
+
+        if (filter.NeedsPurchase is not null)
+        {
+            result = result.Where(x => x.NeedsPurchase == filter.NeedsPurchase.Value);
+        }
+
+        result = result.Skip(filter.Offset);
+        if (filter.Limit is not null)
+        {
+            result = result.Take(filter.Limit.Value);
+        }
+
+        return result.ToList();
+    }
+
+    public Consumable AddConsumable(ConsumableInput input, string actor, string? comment = null)
+    {
+        var consumable = ConsumableNormalizer.Normalize(input);
+        EnsureParentDirectory();
+        EnsureExists();
+
+        using var lease = AcquireFileLease();
+        using var workbook = LoadWorkbook();
+        var worksheet = GetWorksheet(workbook, WorkbookSchema.ConsumablesSheet);
+        EnsureHeaders(worksheet, WorkbookSchema.ConsumableHeaders);
+        var auditWorksheet = GetWorksheet(workbook, WorkbookSchema.AuditSheet);
+        EnsureHeaders(auditWorksheet, WorkbookSchema.AuditHeaders);
+
+        var duplicate = ReadConsumableCodes(worksheet)
+            .FirstOrDefault(x => string.Equals(x, consumable.Code, StringComparison.OrdinalIgnoreCase));
+        if (duplicate is not null)
+        {
+            throw new AssetValidationException(
+                $"Расходный материал с кодом «{consumable.Code}» уже существует.");
+        }
+
+        AppendConsumableRow(worksheet, consumable);
+        AppendAuditRow(
+            auditWorksheet,
+            new AuditEntry(
+                DateTime.Now,
+                "ДОБАВЛЕНИЕ",
+                consumable.Code,
+                consumable.Name,
+                string.Empty,
+                string.IsNullOrWhiteSpace(actor) ? "unknown" : actor.Trim(),
+                string.IsNullOrWhiteSpace(comment) ? "Добавление расходного материала" : comment.Trim()));
+
+        SaveWorkbook(workbook, createBackup: true);
+        return consumable;
+    }
+
+    public Consumable DeleteConsumable(string code, string reason, string actor)
+    {
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            throw new AssetValidationException("Для удаления укажите код расходного материала.");
+        }
+
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            throw new AssetValidationException("Для удаления укажите причину операции.");
+        }
+
+        EnsureDatabaseExists();
+        using var lease = AcquireFileLease();
+        using var workbook = LoadWorkbook();
+        var worksheet = GetWorksheet(workbook, WorkbookSchema.ConsumablesSheet);
+        EnsureHeaders(worksheet, WorkbookSchema.ConsumableHeaders);
+        var auditWorksheet = GetWorksheet(workbook, WorkbookSchema.AuditSheet);
+        EnsureHeaders(auditWorksheet, WorkbookSchema.AuditHeaders);
+
+        var requestedCode = code.Trim();
+        var rows = ReadConsumableRowsWithDiagnostics(worksheet)
+            .Where(x => string.Equals(x.Code, requestedCode, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (rows.Count == 0)
+        {
+            throw new AssetNotFoundException($"Расходный материал «{requestedCode}» не найден.");
+        }
+
+        if (rows.Count > 1)
+        {
+            throw new AssetValidationException(
+                $"В базе обнаружено несколько строк с кодом «{requestedCode}». Сначала исправьте дубликаты вручную.");
+        }
+
+        var diagnostic = rows[0];
+        if (diagnostic.Consumable is null)
+        {
+            throw new AssetValidationException(
+                $"Строка {diagnostic.RowNumber} с кодом «{requestedCode}» содержит ошибки: {diagnostic.Error}");
+        }
+
+        var item = diagnostic.Consumable;
+        worksheet.Row(diagnostic.RowNumber).Delete();
+        AppendAuditRow(
+            auditWorksheet,
+            new AuditEntry(
+                DateTime.Now,
+                "УДАЛЕНИЕ",
+                item.Code,
+                item.Name,
+                $"Остаток {item.Stock}; минимум {item.MinimumStock}",
+                string.IsNullOrWhiteSpace(actor) ? "unknown" : actor.Trim(),
+                reason.Trim()));
+
+        SaveWorkbook(workbook, createBackup: true);
+        return item;
+    }
+
+    /// <summary>
+    /// Регистрирует фактический остаток, найденный при инвентаризации, и уточняет минимальный запас.
+    /// Предыдущий остаток сохраняется в журнале операций.
+    /// </summary>
+    public Consumable RecordInventory(string code, ConsumableInventoryInput input, string actor)
+    {
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            throw new AssetValidationException("Для инвентаризации укажите код расходного материала.");
+        }
+
+        EnsureDatabaseExists();
+        using var lease = AcquireFileLease();
+        using var workbook = LoadWorkbook();
+        var worksheet = GetWorksheet(workbook, WorkbookSchema.ConsumablesSheet);
+        EnsureHeaders(worksheet, WorkbookSchema.ConsumableHeaders);
+        var auditWorksheet = GetWorksheet(workbook, WorkbookSchema.AuditSheet);
+        EnsureHeaders(auditWorksheet, WorkbookSchema.AuditHeaders);
+
+        var requestedCode = code.Trim();
+        var rows = ReadConsumableRowsWithRows(worksheet)
+            .Where(x => string.Equals(x.Consumable.Code, requestedCode, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (rows.Count == 0)
+        {
+            throw new AssetNotFoundException($"Расходный материал «{requestedCode}» не найден.");
+        }
+
+        if (rows.Count > 1)
+        {
+            throw new AssetValidationException(
+                $"В базе обнаружено несколько строк с кодом «{requestedCode}». Сначала исправьте дубликаты вручную.");
+        }
+
+        var row = rows[0];
+        var updated = ConsumableNormalizer.WithInventory(row.Consumable, input);
+        WriteConsumableRow(worksheet.Row(row.RowNumber), updated);
+        AppendAuditRow(
+            auditWorksheet,
+            new AuditEntry(
+                DateTime.Now,
+                "ИНВЕНТАРИЗАЦИЯ",
+                updated.Code,
+                updated.Name,
+                $"Остаток {row.Consumable.Stock}; минимум {row.Consumable.MinimumStock}",
+                string.IsNullOrWhiteSpace(actor) ? "unknown" : actor.Trim(),
+                string.IsNullOrWhiteSpace(input.Note)
+                    ? $"Инвентаризация: остаток {updated.Stock}, минимум {updated.MinimumStock}"
+                    : input.Note.Trim()));
+
+        SaveWorkbook(workbook, createBackup: true);
+        return updated;
+    }
+
+    public ConsumableStatistics GetConsumablesStatistics()
+    {
+        var items = GetConsumables();
+        var purchaseList = items.Where(x => x.NeedsPurchase)
+            .OrderByDescending(x => x.RecommendedPurchase)
+            .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return new ConsumableStatistics(
+            items.Count,
+            items.Sum(x => x.Stock),
+            purchaseList.Count,
+            purchaseList.Sum(x => x.RecommendedPurchase),
+            items.GroupBy(x => x.Category).ToDictionary(g => g.Key, g => g.Count()),
+            purchaseList);
+    }
+
+    /// <summary>
+    /// Добавляет лист расходных материалов в существующую книгу предыдущей версии.
+    /// Раздел «Оборудование» при этом не изменяется.
+    /// </summary>
+    public bool EnsureConsumablesSheet()
+    {
+        EnsureDatabaseExists();
+        using var lease = AcquireFileLease();
+        using var workbook = LoadWorkbook();
+        if (workbook.Worksheets.TryGetWorksheet(WorkbookSchema.ConsumablesSheet, out _))
+        {
+            return false;
+        }
+
+        CreateConsumablesSheet(workbook);
+        SaveWorkbook(workbook, createBackup: true);
+        return true;
+    }
+
+    public IReadOnlyList<string> GetConsumableDataIssues()
+    {
+        EnsureDatabaseExists();
+        using var lease = AcquireFileLease();
+        using var workbook = LoadWorkbook();
+        return ReadConsumableIssues(workbook);
+    }
+
+    private static IReadOnlyList<string> ReadConsumableIssues(XLWorkbook workbook)
+    {
+        if (!workbook.Worksheets.TryGetWorksheet(WorkbookSchema.ConsumablesSheet, out var worksheet))
+        {
+            return Array.Empty<string>();
+        }
+
+        EnsureHeaders(worksheet, WorkbookSchema.ConsumableHeaders);
+
+        return ReadConsumableRowsWithDiagnostics(worksheet)
+            .Where(x => x.Consumable is null)
+            .Select(x => $"Строка {x.RowNumber} листа «{WorkbookSchema.ConsumablesSheet}»: {x.Error}")
+            .ToList();
+    }
+
     /// <summary>
     /// Возвращает список некорректных строк листа активов.
     /// Нужные записи продолжают читаться, поэтому оператор может работать с базой,
@@ -285,10 +572,12 @@ public sealed class ExcelAssetRepository
         var worksheet = GetWorksheet(workbook, WorkbookSchema.AssetsSheet);
         EnsureHeaders(worksheet, WorkbookSchema.AssetHeaders);
 
-        return ReadAssetRowsWithDiagnostics(worksheet)
+        var issues = ReadAssetRowsWithDiagnostics(worksheet)
             .Where(x => x.Asset is null)
-            .Select(x => $"Строка {x.RowNumber}: {x.Error}")
+            .Select(x => $"Строка {x.RowNumber} листа «{WorkbookSchema.AssetsSheet}»: {x.Error}")
             .ToList();
+        issues.AddRange(ReadConsumableIssues(workbook));
+        return issues;
     }
 
     public IReadOnlyList<string> Validate()
@@ -305,11 +594,13 @@ public sealed class ExcelAssetRepository
             using var lease = AcquireFileLease();
             using var workbook = LoadWorkbook();
             var assets = GetWorksheetForValidation(workbook, WorkbookSchema.AssetsSheet, errors);
+            var consumables = GetWorksheetForValidation(workbook, WorkbookSchema.ConsumablesSheet, errors);
             var audit = GetWorksheetForValidation(workbook, WorkbookSchema.AuditSheet, errors);
             var references = GetWorksheetForValidation(workbook, WorkbookSchema.ReferenceSheet, errors);
             var metadata = GetWorksheetForValidation(workbook, WorkbookSchema.MetadataSheet, errors);
 
             ValidateHeaders(assets, WorkbookSchema.AssetHeaders, errors);
+            ValidateHeaders(consumables, WorkbookSchema.ConsumableHeaders, errors);
             ValidateHeaders(audit, WorkbookSchema.AuditHeaders, errors);
             ValidateHeaders(references, WorkbookSchema.ReferenceHeaders, errors);
             ValidateHeaders(metadata, WorkbookSchema.MetadataHeaders, errors);
@@ -328,6 +619,24 @@ public sealed class ExcelAssetRepository
                     if (!seen.Add(diagnostic.InventoryNumber))
                     {
                         errors.Add($"Строка {diagnostic.RowNumber}: повторяется инвентарный номер «{diagnostic.InventoryNumber}».");
+                    }
+                }
+            }
+
+            if (consumables is not null)
+            {
+                var seenCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var diagnostic in ReadConsumableRowsWithDiagnostics(consumables))
+                {
+                    if (diagnostic.Consumable is null)
+                    {
+                        errors.Add($"Строка {diagnostic.RowNumber}: {diagnostic.Error}");
+                        continue;
+                    }
+
+                    if (!seenCodes.Add(diagnostic.Code))
+                    {
+                        errors.Add($"Строка {diagnostic.RowNumber}: повторяется код расходного материала «{diagnostic.Code}».");
                     }
                 }
             }
@@ -363,13 +672,7 @@ public sealed class ExcelAssetRepository
         }
 
         var fullPath = Path.GetFullPath(outputPath);
-        if (string.Equals(fullPath, _databasePath, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(fullPath, _databasePath + ".bak", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(fullPath, _databasePath + LockSuffix, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new AssetValidationException(
-                "Путь экспорта не должен совпадать с файлом базы или его резервной копией. Укажите имя файла .csv.");
-        }
+        EnsureSafeExportPath(fullPath);
 
         EnsureParentDirectory(fullPath);
         var assets = GetAll();
@@ -401,6 +704,56 @@ public sealed class ExcelAssetRepository
 
         File.WriteAllText(fullPath, builder.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
         return fullPath;
+    }
+
+    public string ExportConsumablesCsv(string outputPath)
+    {
+        if (string.IsNullOrWhiteSpace(outputPath))
+        {
+            throw new ArgumentException("Путь экспорта не должен быть пустым.", nameof(outputPath));
+        }
+
+        var fullPath = Path.GetFullPath(outputPath);
+        EnsureSafeExportPath(fullPath);
+        EnsureParentDirectory(fullPath);
+
+        var items = GetConsumables();
+        var builder = new StringBuilder();
+        builder.AppendLine(string.Join(";", WorkbookSchema.ConsumableHeaders.Select(EscapeCsv)));
+        foreach (var item in items)
+        {
+            var values = new[]
+            {
+                item.Code,
+                item.Name,
+                item.Category,
+                item.Unit,
+                item.Stock.ToString(CultureInfo.InvariantCulture),
+                item.MinimumStock.ToString(CultureInfo.InvariantCulture),
+                item.NeedsPurchase ? WorkbookSchema.NeedsPurchaseYes : WorkbookSchema.NeedsPurchaseNo,
+                item.RecommendedPurchase.ToString(CultureInfo.InvariantCulture),
+                item.LastInventoryDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? string.Empty,
+                item.Assignee,
+                item.Location,
+                item.Note,
+                item.CreatedAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+            };
+            builder.AppendLine(string.Join(";", values.Select(EscapeCsv)));
+        }
+
+        File.WriteAllText(fullPath, builder.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+        return fullPath;
+    }
+
+    private void EnsureSafeExportPath(string fullPath)
+    {
+        if (string.Equals(fullPath, _databasePath, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fullPath, _databasePath + ".bak", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fullPath, _databasePath + LockSuffix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new AssetValidationException(
+                "Путь экспорта не должен совпадать с файлом базы или его резервной копией. Укажите имя файла .csv.");
+        }
     }
 
     private static IXLWorksheet? GetWorksheetForValidation(
@@ -520,6 +873,8 @@ public sealed class ExcelAssetRepository
         SetColumnWidths(assets);
         assets.Range(1, 1, 2, WorkbookSchema.AssetHeaders.Length).SetAutoFilter();
 
+        CreateConsumablesSheet(workbook);
+
         var audit = workbook.Worksheets.Add(WorkbookSchema.AuditSheet);
         WriteHeaders(audit, WorkbookSchema.AuditHeaders);
         FormatAuditHeader(audit);
@@ -559,6 +914,22 @@ public sealed class ExcelAssetRepository
         metadata.Cell(4, 2).Value = "Демонстрационная база ИТ-активов; замените демо-записи корпоративными данными";
         metadata.Column(1).Width = 24;
         metadata.Column(2).Width = 100;
+    }
+
+    private static void CreateConsumablesSheet(XLWorkbook workbook)
+    {
+        var consumables = workbook.Worksheets.Add(WorkbookSchema.ConsumablesSheet);
+        WriteHeaders(consumables, WorkbookSchema.ConsumableHeaders);
+        StyleHeader(consumables.Range(1, 1, 1, WorkbookSchema.ConsumableHeaders.Length));
+        consumables.Row(1).Height = 32;
+        consumables.SheetView.FreezeRows(1);
+        var widths = new[] { 14d, 32d, 24d, 16d, 12d, 18d, 18d, 20d, 22d, 22d, 26d, 40d, 22d };
+        for (var i = 0; i < widths.Length; i++)
+        {
+            consumables.Column(i + 1).Width = widths[i];
+        }
+
+        consumables.Range(1, 1, 2, WorkbookSchema.ConsumableHeaders.Length).SetAutoFilter();
     }
 
     private static void WriteHeaders(IXLWorksheet worksheet, IReadOnlyList<string> headers)
@@ -681,6 +1052,143 @@ public sealed class ExcelAssetRepository
         "Списано" => XLColor.FromHtml("#F4CCCC"),
         _ => XLColor.White
     };
+
+    private static void AppendConsumableRow(IXLWorksheet worksheet, Consumable item)
+    {
+        // Append after the last used row. Existing rows and their values are never cleared.
+        var rowNumber = (worksheet.LastRowUsed()?.RowNumber() ?? 1) + 1;
+        WriteConsumableRow(worksheet.Row(rowNumber), item);
+        worksheet.Range(1, 1, rowNumber, WorkbookSchema.ConsumableHeaders.Length).SetAutoFilter();
+    }
+
+    private static void WriteConsumableRow(IXLRow row, Consumable item)
+    {
+        var values = new object?[]
+        {
+            item.Code,
+            item.Name,
+            item.Category,
+            item.Unit,
+            item.Stock,
+            item.MinimumStock,
+            item.NeedsPurchase ? WorkbookSchema.NeedsPurchaseYes : WorkbookSchema.NeedsPurchaseNo,
+            item.RecommendedPurchase,
+            item.LastInventoryDate,
+            item.Assignee,
+            item.Location,
+            item.Note,
+            item.CreatedAt
+        };
+
+        for (var column = 1; column <= values.Length; column++)
+        {
+            if (values[column - 1] is not null)
+            {
+                row.Cell(column).Value = XLCellValue.FromObject(values[column - 1]);
+            }
+        }
+
+        row.Cell(9).Style.DateFormat.Format = "dd.MM.yyyy";
+        row.Cell(13).Style.DateFormat.Format = "dd.MM.yyyy HH:mm:ss";
+        row.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+        row.Style.Alignment.WrapText = true;
+        row.Style.Fill.BackgroundColor = item.NeedsPurchase
+            ? XLColor.FromHtml("#FCE4D6")
+            : XLColor.FromHtml("#E2F0D9");
+    }
+
+    private static IReadOnlyList<Consumable> ReadConsumableRows(IXLWorksheet worksheet) =>
+        ReadConsumableRowsWithRows(worksheet).Select(x => x.Consumable).ToList();
+
+    private static IReadOnlyList<ConsumableRow> ReadConsumableRowsWithRows(IXLWorksheet worksheet) =>
+        ReadConsumableRowsWithDiagnostics(worksheet)
+            .Where(x => x.Consumable is not null)
+            .Select(x => new ConsumableRow(x.RowNumber, x.Consumable!))
+            .ToList();
+
+    private static IReadOnlyList<ConsumableRowDiagnostic> ReadConsumableRowsWithDiagnostics(IXLWorksheet worksheet)
+    {
+        var result = new List<ConsumableRowDiagnostic>();
+        var lastRow = worksheet.LastRowUsed()?.RowNumber() ?? 1;
+        for (var row = 2; row <= lastRow; row++)
+        {
+            var code = ReadText(worksheet.Cell(row, 1));
+            var name = ReadText(worksheet.Cell(row, 2));
+            if (string.IsNullOrWhiteSpace(code) && string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            try
+            {
+                var consumable = ConsumableNormalizer.Normalize(new ConsumableInput(
+                    code,
+                    name,
+                    ReadTextOrDefault(worksheet.Cell(row, 3)),
+                    ReadTextOrDefault(worksheet.Cell(row, 4), WorkbookSchema.DefaultUnit),
+                    ReadInt(worksheet.Cell(row, 5)),
+                    ReadInt(worksheet.Cell(row, 6)),
+                    ReadDate(worksheet.Cell(row, 9)),
+                    ReadTextOrDefault(worksheet.Cell(row, 10)),
+                    ReadTextOrDefault(worksheet.Cell(row, 11)),
+                    worksheet.Cell(row, 12).GetString().Trim()),
+                    ReadDateTime(worksheet.Cell(row, 13)));
+                result.Add(new ConsumableRowDiagnostic(row, consumable, null, consumable.Code));
+            }
+            catch (Exception ex) when (ex is AssetValidationException
+                or FormatException
+                or InvalidDataException
+                or ArgumentException)
+            {
+                result.Add(new ConsumableRowDiagnostic(
+                    row,
+                    null,
+                    $"Некорректные данные: {ex.Message}",
+                    code));
+            }
+        }
+
+        return result;
+    }
+
+    private static IReadOnlyList<string> ReadConsumableCodes(IXLWorksheet worksheet)
+    {
+        var result = new List<string>();
+        var lastRow = worksheet.LastRowUsed()?.RowNumber() ?? 1;
+        for (var row = 2; row <= lastRow; row++)
+        {
+            var code = ReadText(worksheet.Cell(row, 1));
+            if (!string.IsNullOrWhiteSpace(code))
+            {
+                result.Add(code);
+            }
+        }
+
+        return result;
+    }
+
+    private static int ReadInt(IXLCell cell)
+    {
+        var text = ReadText(cell);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return 0;
+        }
+
+        if (cell.DataType == XLDataType.Number)
+        {
+            var number = cell.GetDouble();
+            if (number < int.MinValue || number > int.MaxValue || number != Math.Floor(number))
+            {
+                throw new AssetValidationException(
+                    $"Ожидается целое число, получено «{text}».");
+            }
+
+            return Convert.ToInt32(number, CultureInfo.InvariantCulture);
+        }
+
+        return InputValueParser.ParseInt(text) ?? 0;
+    }
 
     private static void AppendAuditRow(IXLWorksheet worksheet, AuditEntry entry)
     {
@@ -1012,6 +1520,14 @@ public sealed class ExcelAssetRepository
     }
 
     private sealed record AssetRow(int RowNumber, Asset Asset);
+
+    private sealed record ConsumableRow(int RowNumber, Consumable Consumable);
+
+    private sealed record ConsumableRowDiagnostic(
+        int RowNumber,
+        Consumable? Consumable,
+        string? Error,
+        string Code);
 
     private sealed record AssetRowDiagnostic(
         int RowNumber,
